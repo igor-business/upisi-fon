@@ -1,6 +1,6 @@
 /**
- * POST /api/order – receives an application from the order dialog, checks it again and emails it
- * to the team through Resend. Runs in the Cloudflare Worker (worker/index.ts) and, during
+ * POST /api/order – receives an application from the order dialog, checks it again, emails it to
+ * the team and sends the applicant (first student) a confirmation, both through Resend. Runs in the Cloudflare Worker (worker/index.ts) and, during
  * `npm run dev`, inside Vite (vite.config.ts).
  *
  * Environment variables (Cloudflare: Worker → Settings → Variables and Secrets; locally: .env.local):
@@ -15,6 +15,7 @@
  */
 import { PRODUCTS, TIER_STUDENT_LIMITS } from '../src/constants/products.js';
 import type { OrderRequest, OrderStudent, PricingTier, ProductId } from '../src/types/index.js';
+import { CONTACT, SITE_URL } from '../src/constants/company.js';
 import { EMAIL_PATTERN, PHONE_PATTERN, normalizePhone } from '../src/utils/validation.js';
 
 /** Product and tier names as shown on the site (sr/common.json: pricing.products / pricing.tiers). */
@@ -154,68 +155,158 @@ const formatPrice = (amount: number) => `${amount.toString().replace(/\B(?=(\d{3
 const escapeHtml = (text: string) =>
   text.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
 
-function buildEmail(order: CheckedOrder, sentAt: Date) {
-  const productName = PRODUCT_NAMES[order.product];
-  const tierName = TIER_NAMES[order.tier];
-  const count = order.students.length;
-  const subject = `Nova prijava: ${productName} (${tierName}${count > 1 ? `, ${count} polaznika` : ''})`;
-  const date = sentAt.toLocaleString('sr-Latn-RS', { timeZone: 'Europe/Belgrade' });
+/** One message for Resend: recipients, content and where replies go. */
+interface Email {
+  to: string[];
+  subject: string;
+  text: string;
+  html: string;
+  replyTo: string;
+}
 
-  const summary: [string, string][] = [
-    ['Paket', productName],
-    ['Način prijave', tierName],
-    ['Broj polaznika', String(count)],
-    ['Cena po polazniku', formatPrice(order.pricePerStudent)],
-    ['Ukupno', formatPrice(order.total)],
-    ['Promo kod', order.promoCode || '–'],
+const CELL = 'padding:6px 12px;border-bottom:1px solid #e2def0;';
+const MUTED = '#6b6b80';
+
+/** Label/value rows describing the order. The confirmation leaves out rows that say nothing. */
+function summaryRows(order: CheckedOrder, compact: boolean): [string, string][] {
+  const count = order.students.length;
+  const rows: [string, string][] = [
+    ['Paket', PRODUCT_NAMES[order.product]],
+    ['Način prijave', TIER_NAMES[order.tier]],
   ];
+  if (!compact || count > 1) {
+    rows.push(['Broj polaznika', String(count)]);
+  }
+  rows.push(['Cena po polazniku', formatPrice(order.pricePerStudent)], ['Ukupno', formatPrice(order.total)]);
+  if (!compact || order.promoCode) {
+    rows.push(['Promo kod', order.promoCode || '–']);
+  }
+  return rows;
+}
+
+const summaryTableHtml = (rows: [string, string][]) => `<table style="border-collapse:collapse;width:100%;margin-bottom:24px;">
+${rows
+  .map(
+    ([label, value]) =>
+      `<tr><td style="${CELL}color:${MUTED};width:40%;">${escapeHtml(label)}</td><td style="${CELL}font-weight:bold;">${escapeHtml(value)}</td></tr>`,
+  )
+  .join('\n')}
+</table>`;
+
+/** Students as a table; the team's copy links the phone numbers and addresses. */
+function studentsTableHtml(students: OrderStudent[], withLinks: boolean): string {
+  const phone = (s: OrderStudent) =>
+    withLinks ? `<a href="tel:${escapeHtml(normalizePhone(s.phone))}">${escapeHtml(s.phone)}</a>` : escapeHtml(s.phone);
+  const email = (s: OrderStudent) =>
+    withLinks ? `<a href="mailto:${escapeHtml(s.email)}">${escapeHtml(s.email)}</a>` : escapeHtml(s.email);
+  const head = ['#', 'Ime i prezime', 'Telefon', 'Email']
+    .map((title) => `<th style="${CELL}text-align:left;">${title}</th>`)
+    .join('');
+  return `<table style="border-collapse:collapse;width:100%;">
+<tr>${head}</tr>
+${students
+  .map(
+    (s, i) =>
+      `<tr><td style="${CELL}">${i + 1}</td><td style="${CELL}">${escapeHtml(s.name)}</td><td style="${CELL}">${phone(s)}</td><td style="${CELL}">${email(s)}</td></tr>`,
+  )
+  .join('\n')}
+</table>`;
+}
+
+/** The shared frame of both emails (brand colors of the site). */
+const emailLayout = (content: string) => `<!doctype html>
+<html lang="sr"><body style="margin:0;padding:24px;background:#fff4f9;font-family:Arial,sans-serif;color:#1e1b2e;">
+<div style="max-width:640px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;">
+${content}
+</div>
+</body></html>`;
+
+const studentsText = (students: OrderStudent[]) =>
+  students.map((s, i) => `${i + 1}. ${s.name}, ${s.phone}, ${s.email}`);
+
+/** The application for the team. Replies go to the first student. */
+function buildTeamEmail(order: CheckedOrder, sentAt: Date, to: string[]): Email {
+  const productName = PRODUCT_NAMES[order.product];
+  const count = order.students.length;
+  const subject = `Nova prijava: ${productName} (${TIER_NAMES[order.tier]}${count > 1 ? `, ${count} polaznika` : ''})`;
+  const date = sentAt.toLocaleString('sr-Latn-RS', { timeZone: 'Europe/Belgrade' });
+  const rows = summaryRows(order, false);
 
   const text = [
     subject,
     '',
-    ...summary.map(([label, value]) => `${label}: ${value}`),
+    ...rows.map(([label, value]) => `${label}: ${value}`),
     '',
     'Polaznici:',
-    ...order.students.map((s, i) => `${i + 1}. ${s.name}, ${s.phone}, ${s.email}`),
+    ...studentsText(order.students),
     '',
     `Prijava sa sajta upisifon.rs, ${date}.`,
-    'Odgovor na ovaj mejl ide prvom polazniku.',
+    'Odgovor na ovaj mejl ide prvom polazniku. Polaznik je dobio i potvrdu prijave na svoj mejl.',
   ].join('\n');
 
-  const cell = 'padding:6px 12px;border-bottom:1px solid #e2def0;';
-  const html = `<!doctype html>
-<html lang="sr"><body style="margin:0;padding:24px;background:#fff4f9;font-family:Arial,sans-serif;color:#1e1b2e;">
-<div style="max-width:640px;margin:0 auto;background:#ffffff;border-radius:12px;padding:24px;">
-<h2 style="margin:0 0 16px;color:#df0275;">${escapeHtml(subject)}</h2>
-<table style="border-collapse:collapse;width:100%;margin-bottom:24px;">
-${summary
-  .map(
-    ([label, value]) =>
-      `<tr><td style="${cell}color:#6b6b80;width:40%;">${escapeHtml(label)}</td><td style="${cell}font-weight:bold;">${escapeHtml(value)}</td></tr>`,
-  )
-  .join('\n')}
-</table>
+  const html = emailLayout(`<h2 style="margin:0 0 16px;color:#df0275;">${escapeHtml(subject)}</h2>
+${summaryTableHtml(rows)}
 <h3 style="margin:0 0 8px;">Polaznici</h3>
-<table style="border-collapse:collapse;width:100%;">
-<tr><th style="${cell}text-align:left;">#</th><th style="${cell}text-align:left;">Ime i prezime</th><th style="${cell}text-align:left;">Telefon</th><th style="${cell}text-align:left;">Email</th></tr>
-${order.students
-  .map(
-    (s, i) =>
-      `<tr><td style="${cell}">${i + 1}</td><td style="${cell}">${escapeHtml(s.name)}</td><td style="${cell}"><a href="tel:${escapeHtml(normalizePhone(s.phone))}">${escapeHtml(s.phone)}</a></td><td style="${cell}"><a href="mailto:${escapeHtml(s.email)}">${escapeHtml(s.email)}</a></td></tr>`,
-  )
-  .join('\n')}
-</table>
-<p style="margin:24px 0 0;color:#6b6b80;font-size:13px;">Prijava sa sajta upisifon.rs, ${escapeHtml(date)}. Odgovor na ovaj mejl ide prvom polazniku.</p>
-</div>
-</body></html>`;
+${studentsTableHtml(order.students, true)}
+<p style="margin:24px 0 0;color:${MUTED};font-size:13px;">Prijava sa sajta upisifon.rs, ${escapeHtml(date)}. Odgovor na ovaj mejl ide prvom polazniku. Polaznik je dobio i potvrdu prijave na svoj mejl.</p>`);
 
-  return { subject, text, html, replyTo: order.students[0].email };
+  return { to, subject, text, html, replyTo: order.students[0].email };
 }
 
-type Email = ReturnType<typeof buildEmail>;
+/** Confirmation for the person who filled in the form (the first student). Replies go to the team. */
+function buildConfirmationEmail(order: CheckedOrder): Email {
+  const productName = PRODUCT_NAMES[order.product];
+  const applicant = order.students[0];
+  const isGroup = order.students.length > 1;
+  const subject = `Primili smo tvoju prijavu – ${productName}`;
+  const rows = summaryRows(order, true);
+
+  const intro =
+    'Prijava je uspešno primljena, a neko iz našeg tima će te kontaktirati u najkraćem mogućem roku sa svim detaljima.';
+  const promoNote = order.promoCode
+    ? 'Popust po promo kodu obračunavamo kada te kontaktiramo, pa nije uračunat u ukupnu cenu.'
+    : '';
+  const studentsHeading = isGroup ? 'Polaznici' : 'Tvoji podaci';
+  const help = `Ako primetiš grešku u podacima ili imaš pitanje, pozovi nas na ${CONTACT.phone}.`;
+  const signature = 'UpišiFON tim';
+  const footer = `Ovaj mejl je poslat jer je na sajtu ${SITE_URL.replace('https://', '')} popunjena prijava sa ovom email adresom.`;
+
+  const text = [
+    intro,
+    '',
+    'Podaci iz prijave:',
+    ...rows.map(([label, value]) => `${label}: ${value}`),
+    ...(promoNote ? [promoNote] : []),
+    '',
+    `${studentsHeading}:`,
+    ...studentsText(order.students),
+    '',
+    help,
+    '',
+    signature,
+    '',
+    '—',
+    footer,
+  ].join('\n');
+
+  const paragraph = (content: string, extra = '') => `<p style="margin:0 0 16px;line-height:1.5;${extra}">${content}</p>`;
+  const html = emailLayout(`<h2 style="margin:0 0 16px;color:#df0275;">Prijava je primljena</h2>
+${paragraph(escapeHtml(intro))}
+<h3 style="margin:24px 0 8px;">Podaci iz prijave</h3>
+${summaryTableHtml(rows)}
+${promoNote ? paragraph(escapeHtml(promoNote), `margin-top:-12px;color:${MUTED};font-size:13px;`) : ''}
+<h3 style="margin:0 0 8px;">${studentsHeading}</h3>
+${studentsTableHtml(order.students, false)}
+<p style="margin:24px 0 16px;line-height:1.5;">${escapeHtml(help)}</p>
+${paragraph(escapeHtml(signature))}
+<p style="margin:24px 0 0;color:${MUTED};font-size:12px;">${escapeHtml(footer)}</p>`);
+
+  return { to: [applicant.email], subject, text, html, replyTo: CONTACT.email };
+}
 
 interface ResendConfig {
   apiKey: string;
+  /** Team addresses that receive the applications. */
   to: string[];
   from: string;
 }
@@ -232,14 +323,14 @@ function readResendConfig(env: OrderEnv): ResendConfig | null {
   return { apiKey: RESEND_API_KEY, to, from: ORDER_EMAIL_FROM || DEFAULT_FROM };
 }
 
-/** Sends the email through Resend's HTTP API (no SDK needed). Each recipient counts as one email. */
+/** Sends one email through Resend's HTTP API (no SDK needed). Each recipient counts as one email. */
 async function sendWithResend(config: ResendConfig, email: Email): Promise<void> {
   const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
     headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       from: config.from,
-      to: config.to,
+      to: email.to,
       subject: email.subject,
       text: email.text,
       html: email.html,
@@ -286,11 +377,15 @@ export async function handleOrder(request: Request, env: OrderEnv): Promise<Resp
     return json({ error: 'invalid' }, 400);
   }
 
-  const email = buildEmail(order, new Date());
   const config = readResendConfig(env);
+  const teamEmail = buildTeamEmail(order, new Date(), config?.to ?? []);
+  const confirmation = buildConfirmationEmail(order);
   if (!config) {
     if (env.ORDER_DRY_RUN === '1') {
-      console.info(`[api/order] Resend is not configured, so the email is only printed:\n\n${email.text}\n`);
+      console.info(
+        `[api/order] Resend is not configured, so the emails are only printed:\n\n${teamEmail.text}\n\n` +
+          `--- Potvrda za ${confirmation.to[0]} ---\n\n${confirmation.text}\n`,
+      );
       return json({ ok: true });
     }
     console.error('[api/order] Missing RESEND_API_KEY or ORDER_EMAIL_TO.');
@@ -298,10 +393,17 @@ export async function handleOrder(request: Request, env: OrderEnv): Promise<Resp
   }
 
   try {
-    await sendWithResend(config, email);
+    await sendWithResend(config, teamEmail);
   } catch (error) {
     console.error('[api/order] Sending failed:', error);
     return json({ error: 'send_failed' }, 502);
+  }
+
+  // The team already has the application, so a failed confirmation is only logged, never an error.
+  try {
+    await sendWithResend(config, confirmation);
+  } catch (error) {
+    console.error('[api/order] Confirmation email failed:', error);
   }
   return json({ ok: true });
 }
