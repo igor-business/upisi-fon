@@ -1,11 +1,10 @@
-import { existsSync } from 'node:fs'
 import type { IncomingMessage } from 'node:http'
 import { fileURLToPath, URL } from 'node:url'
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 
-/** Environment variables the functions in api/ read (see api/order.ts). */
-const SERVER_ENV_PREFIXES = ['MAILGUN_', 'ORDER_']
+/** Environment variables the Worker reads (see server/order.ts). */
+const SERVER_ENV_PREFIXES = ['RESEND_', 'ORDER_']
 
 function readBody(request: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
@@ -17,35 +16,31 @@ function readBody(request: IncomingMessage): Promise<Buffer> {
 }
 
 /**
- * Runs the Vercel Functions from api/ inside `npm run dev`, so the application form works locally
- * without the Vercel CLI. Variables come from .env.local; without MAILGUN_API_KEY the email is only
- * printed in the terminal. In production Vercel runs the functions itself.
+ * Runs the Cloudflare Worker (worker/index.ts) for /api/* inside `npm run dev`, so the application
+ * form works locally without Wrangler. Variables come from .env.local; without RESEND_API_KEY the
+ * email is only printed in the terminal. In production Cloudflare runs the Worker itself.
  */
-function vercelFunctions(): Plugin {
+function workerApi(): Plugin {
   return {
-    name: 'vercel-functions-dev',
+    name: 'worker-api-dev',
     apply: 'serve',
     configureServer(server) {
-      const env = loadEnv(server.config.mode, process.cwd(), '')
-      for (const [key, value] of Object.entries(env)) {
+      const loaded = loadEnv(server.config.mode, process.cwd(), '')
+      const env: Record<string, string> = {}
+      for (const [key, value] of Object.entries(loaded)) {
         if (SERVER_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
-          process.env[key] ??= value
+          env[key] = value
         }
       }
-      if (!process.env.MAILGUN_API_KEY) {
-        process.env.ORDER_DRY_RUN = '1'
+      if (!env.RESEND_API_KEY) {
+        env.ORDER_DRY_RUN = '1'
       }
+      const workerFile = fileURLToPath(new URL('./worker/index.ts', import.meta.url))
 
       server.middlewares.use(async (req, res, next) => {
         const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`)
-        const name = /^\/api\/([\w-]+)$/.exec(url.pathname)?.[1]
-        if (!name) {
+        if (!url.pathname.startsWith('/api/')) {
           return next()
-        }
-        const file = fileURLToPath(new URL(`./api/${name}.ts`, import.meta.url))
-        if (!existsSync(file)) {
-          res.statusCode = 404
-          return res.end()
         }
 
         try {
@@ -62,8 +57,8 @@ function vercelFunctions(): Plugin {
             body: hasBody ? new Uint8Array(await readBody(req)) : undefined,
           })
 
-          const module = await server.ssrLoadModule(file)
-          const response: Response = await module.default.fetch(request)
+          const module = await server.ssrLoadModule(workerFile)
+          const response: Response = await module.default.fetch(request, env)
 
           res.statusCode = response.status
           response.headers.forEach((value, key) => res.setHeader(key, value))
@@ -79,7 +74,7 @@ function vercelFunctions(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), vercelFunctions()],
+  plugins: [react(), workerApi()],
   resolve: {
     alias: {
       '@': fileURLToPath(new URL('./src', import.meta.url)),

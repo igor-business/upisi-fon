@@ -1,6 +1,6 @@
 import type { OrderRequest } from '@/types';
 
-/** Vercel Function that checks the application and emails it to the team (api/order.ts). */
+/** Cloudflare Worker endpoint that checks the application and emails it to the team (server/order.ts). */
 const ORDER_ENDPOINT = '/api/order';
 
 /** How long the form waits for the server before reporting an error. */

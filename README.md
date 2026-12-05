@@ -22,25 +22,30 @@ npm run preview  # pregled produkcionog builda
 npm run lint     # oxlint
 ```
 
-## Slanje prijava (Mailgun)
+## Slanje prijava (Resend)
 
-Forma za prijavu šalje podatke funkciji `api/order.ts` (Vercel Function), koja ih ponovo proverava, sama računa cenu iz `src/constants/products.ts` i šalje mejl timu preko Mailgun HTTP API-ja. Odgovor na mejl (Reply-To) ide prvom polazniku.
+Forma za prijavu šalje podatke na `/api/order`. Tu ih Cloudflare Worker (`worker/index.ts` → `server/order.ts`) ponovo proverava, sam računa cenu iz `src/constants/products.ts` i šalje mejl timu preko Resend HTTP API-ja. Odgovor na mejl (Reply-To) ide prvom polazniku.
 
 Promenljive su opisane u `.env.example`:
 
-- **Vercel**: Project → Settings → Environment Variables (`MAILGUN_API_KEY`, `MAILGUN_DOMAIN`, `MAILGUN_REGION`, `ORDER_EMAIL_TO`, opciono `ORDER_EMAIL_FROM`).
-- **Lokalno**: kopiraj `.env.example` u `.env.local`. `npm run dev` pokreće i funkcije iz `api/` (plugin u `vite.config.ts`); bez `MAILGUN_API_KEY` mejl se samo ispiše u terminalu.
+- **Cloudflare**: Worker → Settings → Variables and Secrets (`RESEND_API_KEY` kao Secret, `ORDER_EMAIL_TO`, opciono `ORDER_EMAIL_FROM`).
+- **Lokalno**: kopiraj `.env.example` u `.env.local`. `npm run dev` pokreće i Worker za `/api/*` (plugin u `vite.config.ts`); bez `RESEND_API_KEY` mejl se samo ispiše u terminalu.
 
-Mailgun sandbox domen šalje samo na unapred odobrene adrese – za produkciju treba verifikovati pravi domen (npr. `mg.upisifon.rs`).
+Domen `upisifon.rs` mora biti verifikovan u Resend-u (DNS zapisi `resend._domainkey` i `send`), inače mejlovi ne prolaze ili završavaju u spamu.
 
 Zaštita od spama: skriveno polje koje popunjavaju samo botovi i najviše 5 prijava sa jedne IP adrese u 10 minuta.
 
-`vercel.json` preusmerava sve adrese osim `/api/*` na `index.html`, pa direktno otvaranje ili osvežavanje podstranica radi.
+## Hosting (Cloudflare Workers)
+
+Sajt je jedan Cloudflare Worker sa statičkim fajlovima (`wrangler.jsonc`): sve iz `dist/` služi Cloudflare direktno, a Worker se pokreće samo za `/api/*`. Nepoznate adrese vraćaju `index.html`, pa direktno otvaranje ili osvežavanje podstranica radi.
+
+Cloudflare sam pravi build i deploy na svaki push na `main` (build: `npm run build`, deploy: `npx wrangler deploy`).
 
 ## Struktura
 
 ```text
-api/                    # Vercel Functions (order.ts – slanje prijava preko Mailgun-a)
+server/                 # order.ts – provera prijave i slanje mejla preko Resend-a
+worker/                 # Cloudflare Worker (ulaz za /api/*)
 design/                 # Referentni dizajn (nije deo builda)
 public/                 # Statički fajlovi (logo, favicon, images/*.webp)
 src/

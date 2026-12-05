@@ -53,3 +53,7 @@ coverage
 # AI tooling / OS
 .claude/
 Thumbs.db
+
+# Cloudflare Wrangler
+.wrangler
+.dev.vars*

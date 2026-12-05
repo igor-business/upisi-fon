@@ -1,17 +1,17 @@
 /**
  * POST /api/order – receives an application from the order dialog, checks it again and emails it
- * to the team through Mailgun (Vercel Function, Node.js runtime).
+ * to the team through Resend. Runs in the Cloudflare Worker (worker/index.ts) and, during
+ * `npm run dev`, inside Vite (vite.config.ts).
  *
- * Environment variables (Vercel: Project → Settings → Environment Variables; locally: .env.local):
- * - MAILGUN_API_KEY   Mailgun private API key.
- * - MAILGUN_DOMAIN    Sending domain verified in Mailgun (e.g. mg.upisifon.rs).
- * - MAILGUN_REGION    "eu" when the domain is in Mailgun's EU region; otherwise the US API is used.
+ * Environment variables (Cloudflare: Worker → Settings → Variables and Secrets; locally: .env.local):
+ * - RESEND_API_KEY    Resend API key (permission "Sending access" is enough). Store it as a secret.
  * - ORDER_EMAIL_TO    Who receives the applications, comma separated.
- * - ORDER_EMAIL_FROM  Optional sender, default "UpišiFON prijave <prijave@MAILGUN_DOMAIN>".
+ * - ORDER_EMAIL_FROM  Optional sender on the domain verified in Resend,
+ *                     default "UpišiFON prijave <prijave@upisifon.rs>".
  *
- * Without MAILGUN_API_KEY, `npm run dev` only prints the email in the terminal (see vite.config.ts).
+ * Without RESEND_API_KEY, `npm run dev` only prints the email in the terminal.
  *
- * Imports from src/ must end in .js: the function runs as a native ES module on Vercel.
+ * Imports from src/ end in .js, the form ES modules expect after bundling.
  */
 import { PRODUCTS, TIER_STUDENT_LIMITS } from '../src/constants/products.js';
 import type { OrderRequest, OrderStudent, PricingTier, ProductId } from '../src/types/index.js';
@@ -41,7 +41,8 @@ const RATE_LIMIT = 5;
 const RATE_WINDOW_MS = 10 * 60 * 1000;
 const recentRequests = new Map<string, number[]>();
 
-const MAILGUN_TIMEOUT_MS = 10_000;
+const RESEND_TIMEOUT_MS = 10_000;
+const DEFAULT_FROM = 'UpišiFON prijave <prijave@upisifon.rs>';
 
 /** An application that passed every check, with the prices worked out on the server. */
 interface CheckedOrder {
@@ -51,6 +52,15 @@ interface CheckedOrder {
   promoCode: string;
   pricePerStudent: number;
   total: number;
+}
+
+/** Variables the handler reads; on Cloudflare they come from the Worker's env, locally from .env.local. */
+export interface OrderEnv {
+  RESEND_API_KEY?: string;
+  ORDER_EMAIL_TO?: string;
+  ORDER_EMAIL_FROM?: string;
+  /** Set by `npm run dev` when there is no API key: the email is printed instead of sent. */
+  ORDER_DRY_RUN?: string;
 }
 
 const json = (body: unknown, status = 200) => Response.json(body, { status });
@@ -204,57 +214,45 @@ ${order.students
 
 type Email = ReturnType<typeof buildEmail>;
 
-interface MailgunConfig {
+interface ResendConfig {
   apiKey: string;
-  domain: string;
-  baseUrl: string;
   to: string[];
   from: string;
 }
 
-function readMailgunConfig(): MailgunConfig | null {
-  const { MAILGUN_API_KEY, MAILGUN_DOMAIN, MAILGUN_REGION, ORDER_EMAIL_TO, ORDER_EMAIL_FROM } = process.env;
+function readResendConfig(env: OrderEnv): ResendConfig | null {
+  const { RESEND_API_KEY, ORDER_EMAIL_TO, ORDER_EMAIL_FROM } = env;
   const to = (ORDER_EMAIL_TO ?? '')
     .split(',')
     .map((address) => address.trim())
     .filter(Boolean);
-  if (!MAILGUN_API_KEY || !MAILGUN_DOMAIN || to.length === 0) {
+  if (!RESEND_API_KEY || to.length === 0) {
     return null;
   }
-  return {
-    apiKey: MAILGUN_API_KEY,
-    domain: MAILGUN_DOMAIN,
-    baseUrl: MAILGUN_REGION?.toLowerCase() === 'eu' ? 'https://api.eu.mailgun.net' : 'https://api.mailgun.net',
-    to,
-    from: ORDER_EMAIL_FROM || `UpišiFON prijave <prijave@${MAILGUN_DOMAIN}>`,
-  };
+  return { apiKey: RESEND_API_KEY, to, from: ORDER_EMAIL_FROM || DEFAULT_FROM };
 }
 
-/** Sends the email through Mailgun's HTTP API (no SDK needed). */
-async function sendWithMailgun(config: MailgunConfig, email: Email): Promise<void> {
-  const body = new URLSearchParams({
-    from: config.from,
-    subject: email.subject,
-    text: email.text,
-    html: email.html,
-    'h:Reply-To': email.replyTo,
-  });
-  for (const address of config.to) {
-    body.append('to', address);
-  }
-
-  const response = await fetch(`${config.baseUrl}/v3/${encodeURIComponent(config.domain)}/messages`, {
+/** Sends the email through Resend's HTTP API (no SDK needed). Each recipient counts as one email. */
+async function sendWithResend(config: ResendConfig, email: Email): Promise<void> {
+  const response = await fetch('https://api.resend.com/emails', {
     method: 'POST',
-    headers: { Authorization: `Basic ${Buffer.from(`api:${config.apiKey}`).toString('base64')}` },
-    body,
-    signal: AbortSignal.timeout(MAILGUN_TIMEOUT_MS),
+    headers: { Authorization: `Bearer ${config.apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      from: config.from,
+      to: config.to,
+      subject: email.subject,
+      text: email.text,
+      html: email.html,
+      reply_to: email.replyTo,
+    }),
+    signal: AbortSignal.timeout(RESEND_TIMEOUT_MS),
   });
   if (!response.ok) {
-    throw new Error(`Mailgun responded ${response.status}: ${(await response.text()).slice(0, 500)}`);
+    throw new Error(`Resend responded ${response.status}: ${(await response.text()).slice(0, 500)}`);
   }
 }
 
-async function handleOrder(request: Request): Promise<Response> {
+export async function handleOrder(request: Request, env: OrderEnv): Promise<Response> {
   if (request.method !== 'POST') {
     return Response.json({ error: 'method_not_allowed' }, { status: 405, headers: { Allow: 'POST' } });
   }
@@ -276,8 +274,9 @@ async function handleOrder(request: Request): Promise<Response> {
     return json({ ok: true });
   }
 
-  // Vercel always sets the visitor's address; it is missing only in local development (no limit there).
-  const ip = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  // Cloudflare always sets the visitor's address; it is missing only in local development (no limit there).
+  const ip =
+    request.headers.get('cf-connecting-ip') ?? request.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
   if (ip && isRateLimited(ip, Date.now())) {
     return json({ error: 'too_many_requests' }, 429);
   }
@@ -288,25 +287,21 @@ async function handleOrder(request: Request): Promise<Response> {
   }
 
   const email = buildEmail(order, new Date());
-  const config = readMailgunConfig();
+  const config = readResendConfig(env);
   if (!config) {
-    if (process.env.ORDER_DRY_RUN === '1') {
-      console.info(`[api/order] Mailgun is not configured, so the email is only printed:\n\n${email.text}\n`);
+    if (env.ORDER_DRY_RUN === '1') {
+      console.info(`[api/order] Resend is not configured, so the email is only printed:\n\n${email.text}\n`);
       return json({ ok: true });
     }
-    console.error('[api/order] Missing MAILGUN_API_KEY, MAILGUN_DOMAIN or ORDER_EMAIL_TO.');
+    console.error('[api/order] Missing RESEND_API_KEY or ORDER_EMAIL_TO.');
     return json({ error: 'not_configured' }, 500);
   }
 
   try {
-    await sendWithMailgun(config, email);
+    await sendWithResend(config, email);
   } catch (error) {
     console.error('[api/order] Sending failed:', error);
     return json({ error: 'send_failed' }, 502);
   }
   return json({ ok: true });
 }
-
-export default {
-  fetch: handleOrder,
-};

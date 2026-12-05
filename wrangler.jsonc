@@ -1,0 +1,18 @@
+// Cloudflare Worker for upisifon.rs: the site from dist/ plus /api/order (worker/index.ts).
+// Build: `npm run build`, deploy: `npx wrangler deploy` (Cloudflare does both on every push to main).
+{
+  "$schema": "https://unpkg.com/wrangler/config-schema.json",
+  "name": "upisi-fon",
+  "main": "worker/index.ts",
+  "compatibility_date": "2025-09-01",
+  "assets": {
+    "directory": "./dist",
+    // Unknown paths return index.html, so refreshing a subpage works.
+    "not_found_handling": "single-page-application",
+    // The Worker runs only for the API; everything else is served straight from dist/.
+    "run_worker_first": ["/api/*"]
+  },
+  // Variables are set in the dashboard (Settings → Variables and Secrets); deploys must not remove them.
+  "keep_vars": true,
+  "observability": { "enabled": true }
+}
