@@ -177,7 +177,11 @@ function summaryRows(order: CheckedOrder, compact: boolean): [string, string][] 
   if (!compact || count > 1) {
     rows.push(['Broj polaznika', String(count)]);
   }
-  rows.push(['Cena po polazniku', formatPrice(order.pricePerStudent)], ['Ukupno', formatPrice(order.total)]);
+  // For a single student the price per student is the same as the total, so it is shown only for groups.
+  if (count > 1) {
+    rows.push(['Cena po polazniku', formatPrice(order.pricePerStudent)]);
+  }
+  rows.push(['Ukupno', formatPrice(order.total)]);
   if (!compact || order.promoCode) {
     rows.push(['Promo kod', order.promoCode || '–']);
   }
