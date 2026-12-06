@@ -241,14 +241,13 @@ function buildTeamEmail(order: CheckedOrder, sentAt: Date, to: string[]): Email 
     ...studentsText(order.students),
     '',
     `Prijava sa sajta upisifon.rs, ${date}.`,
-    'Odgovor na ovaj mejl ide prvom polazniku. Polaznik je dobio i potvrdu prijave na svoj mejl.',
   ].join('\n');
 
   const html = emailLayout(`<h2 style="margin:0 0 16px;color:#df0275;">${escapeHtml(subject)}</h2>
 ${summaryTableHtml(rows)}
 <h3 style="margin:0 0 8px;">Polaznici</h3>
 ${studentsTableHtml(order.students, true)}
-<p style="margin:24px 0 0;color:${MUTED};font-size:13px;">Prijava sa sajta upisifon.rs, ${escapeHtml(date)}. Odgovor na ovaj mejl ide prvom polazniku. Polaznik je dobio i potvrdu prijave na svoj mejl.</p>`);
+<p style="margin:24px 0 0;color:${MUTED};font-size:13px;">Prijava sa sajta upisifon.rs, ${escapeHtml(date)}.</p>`);
 
   return { to, subject, text, html, replyTo: order.students[0].email };
 }
